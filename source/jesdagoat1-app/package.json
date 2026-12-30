@@ -1,0 +1,27 @@
+{
+  "name": "jesdagoat1-chess-bot",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Play chess against Stockfish in your browser.",
+  "scripts": {
+    "dev": "npm run copy:engine && vite --host 0.0.0.0",
+    "build": "npm run copy:engine && vite build",
+    "preview": "vite preview --host 0.0.0.0",
+    "test:browser": "node browser-test.js",
+    "test:csp": "node csp-test.js",
+    "copy:engine": "node scripts/copy-engine.mjs",
+    "test": "node --test src/*.test.js"
+  },
+  "dependencies": {
+    "chess.js": "^1.4.0",
+    "react": "^19.3.1",
+    "react-chessboard": "^5.12.4",
+    "react-dom": "^19.3.1",
+    "stockfish": "^19.0.2"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.4.0",
+    "vite": "^8.4.5"
+  }
+}
