@@ -1,0 +1,38 @@
+name: Publish reviewed chess site
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and verify reviewed release files
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, pathlib, urllib.parse, urllib.request
+          base = 'https://4188-ir7ydz1du6ef8tbjt1j9l-4e9480f2.us7.manus.computer/'
+          raw = urllib.request.urlopen(base + 'release-manifest.json', timeout=60).read()
+          if hashlib.sha256(raw).hexdigest() != '1fe2e6bd8261f1a1f935e862fd47c1eeaabf732670aeae36054e8eb995a42efc':
+              raise SystemExit('Release manifest verification failed')
+          files = json.loads(raw)
+          for name, expected in files.items():
+              path = pathlib.PurePosixPath(name)
+              if path.is_absolute() or '..' in path.parts:
+                  raise SystemExit('Invalid release path')
+              data = urllib.request.urlopen(base + urllib.parse.quote(name, safe='/'), timeout=60).read()
+              if hashlib.sha256(data).hexdigest() != expected:
+                  raise SystemExit('Release verification failed for ' + name)
+              dest = pathlib.Path(name)
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              dest.write_bytes(data)
+          print('Verified', len(files), 'reviewed release files')
+          PY
+      - name: Commit reviewed files
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git diff --cached --quiet || git commit -m 'Publish reviewed chess site'
+          git push origin HEAD:main
