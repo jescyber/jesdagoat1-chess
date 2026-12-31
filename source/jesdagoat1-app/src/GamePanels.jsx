@@ -21,7 +21,7 @@ export function MaterialPanel({ summary }) {
   </section>;
 }
 
-export function MoveHistoryPanel({ history, onCopy, copyStatus }) {
+export function MoveHistoryPanel({ history, onCopy, copyStatus, archiveText = '', archiveWarning = '', archiveStatus = '', onCopyAll }) {
   const plies = history.map((move, index) => `${index % 2 === 0 ? `${Math.floor(index / 2) + 1}. ` : ''}${move.san}`);
   return <section className="moves panel" aria-label="Move history">
     <div className="panel-heading"><h2>Move history</h2><button type="button" className="copy-button" onClick={onCopy}>Copy PGN</button></div>
@@ -29,5 +29,22 @@ export function MoveHistoryPanel({ history, onCopy, copyStatus }) {
       <p aria-live="polite">{plies.length ? plies.join(' ') : 'Your game starts here.'}</p>
     </div>
     <span className="copy-status" role="status" aria-live="polite">{copyStatus}</span>
+    <div className="archive-block">
+      <div className="panel-heading">
+        <h3>Your saved PGNs</h3>
+        <button type="button" className="copy-button copy-all-button" onClick={onCopyAll} disabled={!archiveText}>Copy All PGNs</button>
+      </div>
+      <p className="muted archive-hint">Tap Copy All, or select the text below to copy it. Finished games are saved on this device only.</p>
+      {archiveWarning && <p className="archive-warning" role="status">{archiveWarning}</p>}
+      <textarea
+        className="archive-text"
+        aria-label="Saved finished-game PGNs as plain text"
+        readOnly
+        rows={6}
+        value={archiveText}
+        placeholder={archiveText ? undefined : 'No finished games saved yet. Win, lose, or draw a game and its PGN will appear here.'}
+      />
+      <span className="copy-status archive-status" role="status" aria-live="polite">{archiveStatus}</span>
+    </div>
   </section>;
 }

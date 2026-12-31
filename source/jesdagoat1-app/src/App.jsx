@@ -6,6 +6,7 @@ import { getGameSummary, getGameStatus, getUndoPlyCount, kingSquareOf, formatCp,
 import { playChessSound } from './sounds.js';
 import { PART_LABELS, openingBookMove, styleBonus } from './playstyle.js';
 import { getPlayerResult, getRank, readRatingProfile, recordGameOnce, saveRatingProfile } from './ratings.js';
+import { appendFinishedGamePgn, joinArchivedPgns, readPgnArchive, savePgnArchive } from './pgn-archive.js';
 import {
   MAX_SEARCH_MS,
   MULTI_PV,
@@ -43,6 +44,11 @@ export default function App() {
   const [profile, setProfile] = useState(ratingLoad.profile);
   const profileRef = useRef(ratingLoad.profile);
   const [storageWarning, setStorageWarning] = useState(ratingLoad.warning);
+  const [archiveLoad] = useState(() => readPgnArchive());
+  const [pgnArchive, setPgnArchive] = useState(archiveLoad.archive);
+  const pgnArchiveRef = useRef(archiveLoad.archive);
+  const [archiveWarning, setArchiveWarning] = useState(archiveLoad.warning);
+  const [archiveStatus, setArchiveStatus] = useState('');
   const [tierLocked, setTierLocked] = useState(false);
   const [scoreMessage, setScoreMessage] = useState('');
   const [aboutOpen, setAboutOpen] = useState(false);
@@ -78,6 +84,11 @@ export default function App() {
     setProfile(scored.profile);
     const saved = saveRatingProfile(scored.profile);
     setStorageWarning(saved.warning);
+    const nextArchive = appendFinishedGamePgn(pgnArchiveRef.current, gameRef.current.pgn());
+    pgnArchiveRef.current = nextArchive;
+    setPgnArchive(nextArchive);
+    const savedArchive = savePgnArchive(nextArchive);
+    setArchiveWarning(savedArchive.warning);
     const change = `${scored.match.change > 0 ? '+' : ''}${scored.match.change}`;
     setScoreMessage(`${result === 'win' ? 'Win' : result === 'loss' ? 'Loss' : 'Draw'} recorded: ${change} points · rating ${scored.profile.rating}.`);
   }
@@ -350,6 +361,29 @@ export default function App() {
     }
   }
 
+  async function copyAllPgns() {
+    const allPgns = joinArchivedPgns(pgnArchiveRef.current);
+    if (!allPgns) {
+      setArchiveStatus('No finished games to copy yet');
+      setToast('No finished games to copy yet');
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = window.setTimeout(() => setToast(''), 2400);
+      return;
+    }
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(allPgns);
+      setArchiveStatus('All saved PGNs copied.');
+      setToast('Copied!');
+    } catch {
+      setArchiveStatus('Copy unavailable here; long-press the text above to select and copy it.');
+      setToast('');
+      return;
+    }
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(''), 2400);
+  }
+
   function onSquareClick({ square }) {
     const current = gameRef.current;
     if (!ready || thinking || current.isGameOver() || current.turn() !== sideRef.current || promotion) return;
@@ -590,7 +624,15 @@ export default function App() {
               </ol> : <p className="muted">Completed results appear here.</p>}
             </section>
             <MaterialPanel summary={summary} />
-            <MoveHistoryPanel history={history} onCopy={copyPgn} copyStatus={copyStatus} />
+            <MoveHistoryPanel
+              history={history}
+              onCopy={copyPgn}
+              copyStatus={copyStatus}
+              archiveText={joinArchivedPgns(pgnArchive)}
+              archiveWarning={archiveWarning}
+              archiveStatus={archiveStatus}
+              onCopyAll={copyAllPgns}
+            />
             <section className="panel" aria-label="Bot move explanation">
               <h2>Why JesDaGoat1 played that</h2>
               {lastBotMove ? <>
