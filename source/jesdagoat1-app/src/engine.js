@@ -9,7 +9,7 @@ export const MAX_SEARCH_MS = 30000;
 // Elo labels are estimates supplied for the tiers, not empirically calibrated ratings.
 // Depth and node limits are caps: the first reached ends the search.
 export const TIERS = [
-  { id: 1, name: 'Current', label: '~300–400', depth: 1, nodes: 5000, temperature: 240 },
+  { id: 1, name: 'Current', label: '~300–400', depth: 1, nodes: 7500, temperature: 240 },
   { id: 2, name: 'Club', label: '~850', depth: 5, nodes: 50000, temperature: 120 },
   { id: 3, name: 'Tactician', label: '~1350', depth: 8, nodes: 100000, temperature: 70 },
   { id: 4, name: 'Expert', label: '~1850', depth: 12, nodes: 150000, temperature: 35 },
