@@ -382,9 +382,9 @@ function softmax(candidates, temperature, random) {
 
 function tierOneSelection(candidates, temperature, random) {
   const ranked = [...candidates].sort((a, b) => b.engineCp - a.engineCp);
-  const tunnelVision = ranked.slice(2, 6);
+  const tunnelVision = ranked.slice(2, 8);
   const stronger = ranked.slice(0, 2);
-  const suboptimalPick = tunnelVision.length > 0 && random() < 0.25;
+  const suboptimalPick = tunnelVision.length > 0 && random() < 0.5;
   return softmax(suboptimalPick ? tunnelVision : stronger, temperature, random);
 }
 
