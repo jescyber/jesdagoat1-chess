@@ -25,11 +25,17 @@ export function kingSquareOf(game) {
 }
 
 /** Derive user-facing game status and check/mate banners from chess.js state. */
-export function getGameStatus(game, { error = '', ready = true, thinking = false, playerSide = 'w', tierName = 'Current' } = {}) {
+export function getGameStatus(game, { error = '', ready = true, thinking = false, analyzing = false, manualResult = null, playerSide = 'w', tierName = 'Current' } = {}) {
   const inCheck = game.isCheck();
   const isMate = game.isCheckmate();
   if (error) return { status: error, banner: null };
   if (!ready) return { status: 'Loading Stockfish…', banner: null };
+  if (manualResult === 'resigned') {
+    return { status: 'You resigned — JesDaGoat1 wins', banner: { className: 'mate-banner', text: '🏳 You resigned — JesDaGoat1 wins. Game over.' } };
+  }
+  if (manualResult === 'draw-agreed') {
+    return { status: 'Draw agreed', banner: { className: 'draw-banner', text: '½–½ Draw agreed. Game over.' } };
+  }
   if (isMate) {
     const winner = game.turn() === 'w' ? 'Black' : 'White';
     return { status: `Checkmate — ${winner} wins`, banner: { className: 'mate-banner', text: `♚ CHECKMATE — ${winner} wins. Game over.` } };
@@ -43,6 +49,7 @@ export function getGameStatus(game, { error = '', ready = true, thinking = false
     return { status: 'Check! Your king is in check — your move', banner: { className: 'check-banner', text: '⚠ CHECK — your king is under attack. You must get out of check.' } };
   }
   if (thinking || game.turn() !== playerSide) return { status: `JesDaGoat1 (${tierName}) is thinking…`, banner: null };
+  if (analyzing) return { status: 'Your move · analysing lines…', banner: null };
   return { status: 'Your move', banner: null };
 }
 

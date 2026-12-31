@@ -1,21 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Chess } from 'chess.js';
 import { Chessboard } from 'react-chessboard';
-import { MaterialPanel, MoveHistoryPanel } from './GamePanels.jsx';
+import { LinesPanel, MaterialPanel, MoveHistoryPanel } from './GamePanels.jsx';
 import { getGameSummary, getGameStatus, getUndoPlyCount, kingSquareOf, formatCp, undoPlayerTurn } from './ui.js';
 import { playChessSound } from './sounds.js';
 import { PART_LABELS, openingBookMove, styleBonus } from './playstyle.js';
 import { getPlayerResult, getRank, readRatingProfile, recordGameOnce, saveRatingProfile } from './ratings.js';
 import { appendFinishedGamePgn, joinArchivedPgns, readPgnArchive, savePgnArchive } from './pgn-archive.js';
 import {
+  IDLE_ANALYSIS,
   MAX_SEARCH_MS,
   MULTI_PV,
   TIERS,
+  applyPremove,
+  botAcceptsDraw,
+  buildDisplayLines,
+  canStartIdleAnalysis,
   multiPvForTier,
   chooseFromCandidates,
   clearJobTimers,
   cloneWithHistory,
+  displayLinesFromJob,
   historyToUci,
+  isPremoveLegal,
   latestCompleteLines,
   parseInfo,
 } from './engine.js';
@@ -40,6 +47,13 @@ export default function App() {
   const audioContextRef = useRef(null);
   const mutedRef = useRef(false);
   const toastTimerRef = useRef(null);
+  const manualResultRef = useRef(null);
+  const premoveRef = useRef(null);
+  const drawCooldownRef = useRef(false);
+  const confirmResignRef = useRef(false);
+  const confirmResignTimerRef = useRef(null);
+  const linesRef = useRef(null);
+  const staleBestmovesRef = useRef(0);
   const [ratingLoad] = useState(() => readRatingProfile());
   const [profile, setProfile] = useState(ratingLoad.profile);
   const profileRef = useRef(ratingLoad.profile);
@@ -52,6 +66,14 @@ export default function App() {
   const [tierLocked, setTierLocked] = useState(false);
   const [scoreMessage, setScoreMessage] = useState('');
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [manualResult, setManualResult] = useState(null);
+  const [premove, setPremove] = useState(null);
+  const [confirmResign, setConfirmResign] = useState(false);
+  const [drawCooldown, setDrawCooldown] = useState(false);
+  const [offeringDraw, setOfferingDraw] = useState(false);
+  const [linesState, setLinesState] = useState(null);
+  const [lastBotLines, setLastBotLines] = useState(null);
+  const [linesOpen, setLinesOpen] = useState(() => (typeof window !== 'undefined' ? window.innerWidth > 760 : true));
   const [version, setVersion] = useState(0);
   const [side, setSide] = useState('w');
   const [tierId, setTierId] = useState(1);
@@ -75,11 +97,21 @@ export default function App() {
     return () => aboutTriggerRef.current?.focus();
   }, [aboutOpen]);
 
-  function scoreFinishedGame() {
-    const result = getPlayerResult(gameRef.current, sideRef.current);
+  function showToast(text) {
+    setToast(text);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(''), 2400);
+  }
+
+  function scoreFinishedGame(explicitResult) {
+    const result = explicitResult || getPlayerResult(gameRef.current, sideRef.current);
     if (!result) return;
     const scored = recordGameOnce(scoredGamesRef.current, gameIdRef.current, profileRef.current, result, tierRef.current);
     if (!scored.scored) return;
+    const pgnResult = result === 'draw'
+      ? '1/2-1/2'
+      : ((result === 'win') === (sideRef.current === 'w') ? '1-0' : '0-1');
+    gameRef.current.setHeader('Result', pgnResult);
     profileRef.current = scored.profile;
     setProfile(scored.profile);
     const saved = saveRatingProfile(scored.profile);
@@ -91,6 +123,82 @@ export default function App() {
     setArchiveWarning(savedArchive.warning);
     const change = `${scored.match.change > 0 ? '+' : ''}${scored.match.change}`;
     setScoreMessage(`${result === 'win' ? 'Win' : result === 'loss' ? 'Loss' : 'Draw'} recorded: ${change} points · rating ${scored.profile.rating}.`);
+  }
+
+  function cancelActiveJob() {
+    const job = searchRef.current;
+    if (!job) return;
+    clearJobTimers(job);
+    searchRef.current = null;
+    // A live searching job emits exactly one more bestmove after `stop`;
+    // shield the next job from mistaking it for its own result. Jobs that
+    // never searched (phase 'ready') or already finished emit nothing, so
+    // shielding for them would swallow the next real bestmove instead.
+    if (job.phase === 'searching' && !job.staleShielded) {
+      job.staleShielded = true;
+      staleBestmovesRef.current += 1;
+      workerRef.current?.postMessage('stop');
+    }
+    if (job.compare || job.evaluate) job.reject(new Error('cancelled'));
+  }
+
+  function clearPremove(silent = true) {
+    premoveRef.current = null;
+    setPremove(null);
+    if (!silent) showToast('Premove cancelled');
+  }
+
+  function endGameManually(kind) {
+    gameRevisionRef.current += 1;
+    cancelActiveJob();
+    workerRef.current?.postMessage('stop');
+    setThinking(false);
+    setOfferingDraw(false);
+    clearPremove();
+    confirmResignRef.current = false;
+    setConfirmResign(false);
+    if (confirmResignTimerRef.current) window.clearTimeout(confirmResignTimerRef.current);
+    linesRef.current = null;
+    setLinesState(null);
+    setLastBotLines(null);
+    manualResultRef.current = kind;
+    setManualResult(kind);
+    tierLockedRef.current = true;
+    setTierLocked(true);
+    selectedRef.current = null;
+    setSelected(null);
+    setPromotion(null);
+    scoreFinishedGame(kind === 'resigned' ? 'loss' : 'draw');
+    refresh();
+  }
+
+  function executeQueuedPremove() {
+    const queued = premoveRef.current;
+    if (!queued) return;
+    premoveRef.current = null;
+    setPremove(null);
+    const current = gameRef.current;
+    if (manualResultRef.current || current.isGameOver() || current.turn() !== sideRef.current) return;
+    if (searchRef.current?.evaluate) cancelActiveJob();
+    const played = applyPremove(current, queued, sideRef.current);
+    if (!played) {
+      showToast('Premove cancelled');
+      return;
+    }
+    linesRef.current = null;
+    setLinesState(null);
+    setLastBotLines(null);
+    tierLockedRef.current = true;
+    setTierLocked(true);
+    gameRevisionRef.current += 1;
+    selectedRef.current = null;
+    setSelected(null);
+    setPromotion(null);
+    setLastBotMove(null);
+    setCompare('');
+    playMoveSound(played);
+    refresh();
+    scoreFinishedGame();
   }
 
   function primeAudio() {
@@ -110,8 +218,9 @@ export default function App() {
     try { playChessSound(audioContextRef.current, sound); } catch { /* Ignore unsupported audio playback. */ }
   }
 
-  function applyBotMove(chosen, explanation) {
+  function applyBotMove(chosen, explanation, displayLines = []) {
     const current = gameRef.current;
+    if (manualResultRef.current) return;
     if (current.turn() === sideRef.current) return;
     const move = current.move({
       from: chosen.from,
@@ -119,10 +228,24 @@ export default function App() {
       ...(chosen.promotion ? { promotion: chosen.promotion } : {}),
     });
     if (!move) throw new Error('Illegal bot move');
-    setLastBotMove({ san: move.san, ...explanation });
+    setLastBotMove({ san: move.san, from: move.from, to: move.to, promotion: move.promotion, ...explanation });
+    setLastBotLines(displayLines.length ? { rows: displayLines, depth: displayLines[0].depth } : null);
+    if (explanation.book) {
+      linesRef.current = null;
+      setLinesState(null);
+    }
     playMoveSound(move);
     refresh();
     scoreFinishedGame();
+    if (current.isGameOver()) {
+      clearPremove();
+      selectedRef.current = null;
+      setSelected(null);
+    } else if (!manualResultRef.current) {
+      drawCooldownRef.current = false;
+      setDrawCooldown(false);
+      executeQueuedPremove();
+    }
   }
 
   // Starting a new worker invalidates any active search and its callbacks.
@@ -130,11 +253,13 @@ export default function App() {
     const oldJob = searchRef.current;
     if (oldJob) {
       clearJobTimers(oldJob);
-      if (oldJob.compare) oldJob.reject(new Error('cancelled'));
+      if (oldJob.compare || oldJob.evaluate) oldJob.reject(new Error('cancelled'));
     }
     if (workerRef.current) workerRef.current.terminate();
     searchRef.current = null;
+    staleBestmovesRef.current = 0;
     setThinking(false);
+    setOfferingDraw(false);
     setReady(false);
     setError('');
 
@@ -154,7 +279,9 @@ export default function App() {
             job.phase = 'searching';
             const moves = job.historyUci.join(' ');
             worker.postMessage(`position startpos${moves ? ` moves ${moves}` : ''}`);
-            worker.postMessage(`go depth ${job.tier.depth} nodes ${job.tier.nodes}`);
+            worker.postMessage(job.evaluate
+              ? `go depth ${job.evalDepth} nodes ${job.evalNodes}`
+              : `go depth ${job.tier.depth} nodes ${job.tier.nodes}`);
           }
         } else if (trimmed.startsWith('info ')) {
           const job = searchRef.current;
@@ -162,30 +289,57 @@ export default function App() {
           if (job && info) {
             if (!job.depths.has(info.depth)) job.depths.set(info.depth, new Map());
             job.depths.get(info.depth).set(info.multiPV, info);
+            if (!job.evaluate && !job.compare && info.depth !== job.lastLiveDepth) {
+              const live = displayLinesFromJob(job, job.position);
+              if (live.length) {
+                job.lastLiveDepth = info.depth;
+                linesRef.current = { fen: job.position, perspective: 'bot', rows: live, depth: live[0].depth };
+                setLinesState(linesRef.current);
+              }
+            }
           }
         } else if (trimmed.startsWith('bestmove ')) {
+          if (staleBestmovesRef.current > 0) {
+            staleBestmovesRef.current -= 1;
+            continue;
+          }
           const job = searchRef.current;
           if (!job) continue;
           clearJobTimers(job);
           searchRef.current = null;
-          setThinking(false);
+          if (!job.evaluate) setThinking(false);
           const current = gameRef.current;
-          const stillCurrent = job.compare
-            ? current.fen() === job.guardFen && gameRevisionRef.current === job.revision
-            : current.fen() === job.position && gameRevisionRef.current === job.revision;
+          const stillCurrent = (job.compare || job.evaluate)
+            ? current.fen() === job.guardFen && gameRevisionRef.current === job.revision && !manualResultRef.current
+            : current.fen() === job.position && gameRevisionRef.current === job.revision && !manualResultRef.current;
           if (!stillCurrent) {
-            if (job.compare) job.reject(new Error('position changed'));
+            if (job.compare || job.evaluate) job.reject(new Error('position changed'));
             continue;
           }
           try {
+            if (job.evaluate) {
+              const rows = displayLinesFromJob(job, job.position);
+              const top = rows[0] || null;
+              if (top) {
+                linesRef.current = { fen: job.position, perspective: 'user', rows, depth: top.depth };
+                setLinesState(linesRef.current);
+              }
+              job.resolve({ topLine: top, rows });
+              continue;
+            }
             const lines = latestCompleteLines(job, job.position);
+            const display = buildDisplayLines(job.position, lines);
+            if (!job.compare && display.length) {
+              linesRef.current = { fen: job.position, perspective: 'bot', rows: display, depth: display[0].depth };
+              setLinesState(linesRef.current);
+            }
             const { chosen, explanation } = chooseFromCandidates(
               job.position, lines, job.tier, job.history, trimmed.split(/\s+/)[1],
             );
             if (job.compare) job.resolve({ chosen, explanation });
-            else applyBotMove(chosen, explanation);
+            else applyBotMove(chosen, explanation, display);
           } catch (searchError) {
-            if (job.compare) job.reject(searchError);
+            if (job.compare || job.evaluate) job.reject(searchError);
             else setError('Stockfish could not choose a legal move. Start a new game to try again.');
           }
         }
@@ -197,8 +351,9 @@ export default function App() {
       if (job) {
         clearJobTimers(job);
         searchRef.current = null;
-        if (job.compare) job.reject(new Error('worker error'));
+        if (job.compare || job.evaluate) job.reject(new Error('worker error'));
       }
+      setOfferingDraw(false);
       setReady(false);
       setThinking(false);
       setError('Stockfish could not load. Reload the page to try again.');
@@ -217,6 +372,7 @@ export default function App() {
 
   useEffect(() => () => {
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    if (confirmResignTimerRef.current) window.clearTimeout(confirmResignTimerRef.current);
   }, []);
 
   const game = gameRef.current;
@@ -225,7 +381,8 @@ export default function App() {
   useEffect(() => {
     const current = gameRef.current;
     const worker = workerRef.current;
-    if (error || !ready || !worker || current.isGameOver() || current.turn() === sideRef.current || searchRef.current || thinking) return;
+    if (searchRef.current?.evaluate) cancelActiveJob();
+    if (error || !ready || !worker || manualResultRef.current || current.isGameOver() || current.turn() === sideRef.current || searchRef.current || thinking) return;
     const activeTier = TIERS[tierRef.current - 1];
     const bookMove = openingBookMove(current);
     if (bookMove) {
@@ -248,6 +405,7 @@ export default function App() {
       tier: activeTier,
       phase: 'ready',
       compare: false,
+      evaluate: false,
       timer: null,
       watchdog: null,
       timedOut: false,
@@ -273,11 +431,82 @@ export default function App() {
     }, MAX_SEARCH_MS);
   }, [ready, version, side, thinking, error]);
 
+  // Idle analysis: on the user's turn with no search running, evaluate the
+  // current position (MultiPV 3, depth 10 cap) so Lines stays current for the
+  // user too. Cancelled implicitly by revision guards on any move/new game.
+  useEffect(() => {
+    const current = gameRef.current;
+    const worker = workerRef.current;
+    if (!canStartIdleAnalysis({
+      ready, error, thinking, gameOver: current.isGameOver(), manualEnded: manualResult,
+      turn: current.turn(), playerSide: side, hasWorker: Boolean(worker), hasSearch: Boolean(searchRef.current),
+    })) return undefined;
+    const fen = current.fen();
+    if (linesRef.current?.fen === fen && linesRef.current.perspective === 'user') return undefined;
+    const history = current.history();
+    const historyMoves = current.history({ verbose: true });
+    let settled = false;
+    const job = {
+      position: fen,
+      guardFen: fen,
+      revision: gameRevisionRef.current,
+      history,
+      historyUci: historyToUci(historyMoves),
+      depths: new Map(),
+      tier: TIERS[tierRef.current - 1],
+      phase: 'ready',
+      compare: false,
+      evaluate: true,
+      idle: true,
+      evalDepth: IDLE_ANALYSIS.depth,
+      evalNodes: IDLE_ANALYSIS.nodes,
+      resolve: () => { settled = true; },
+      reject: () => { settled = true; },
+      timer: null,
+      watchdog: null,
+      timedOut: false,
+    };
+    searchRef.current = job;
+    worker.postMessage(`setoption name MultiPV value ${IDLE_ANALYSIS.multiPV}`);
+    worker.postMessage('isready');
+    job.timer = window.setTimeout(() => {
+      if (searchRef.current !== job) return;
+      job.timedOut = true;
+      worker.postMessage('stop');
+      job.watchdog = window.setTimeout(() => {
+        if (searchRef.current !== job) return;
+        searchRef.current = null;
+        settled = true;
+      }, 4000);
+    }, MAX_SEARCH_MS);
+    return () => {
+      if (searchRef.current === job) {
+        // Stop the worker search and shield its eventual bestmove, otherwise
+        // that stale bestmove can be mistaken for the next job's result.
+        cancelActiveJob();
+        settled = true;
+      }
+    };
+  }, [ready, version, side, thinking, error, manualResult]);
+
   function newGame(chosenSide = sideRef.current) {
     gameRevisionRef.current += 1;
     gameIdRef.current += 1;
     tierLockedRef.current = false;
     setTierLocked(false);
+    manualResultRef.current = null;
+    setManualResult(null);
+    premoveRef.current = null;
+    setPremove(null);
+    drawCooldownRef.current = false;
+    setDrawCooldown(false);
+    confirmResignRef.current = false;
+    setConfirmResign(false);
+    if (confirmResignTimerRef.current) window.clearTimeout(confirmResignTimerRef.current);
+    linesRef.current = null;
+    setLinesState(null);
+    setLastBotLines(null);
+    setOfferingDraw(false);
     sideRef.current = chosenSide;
     setSide(chosenSide);
     setFlipped(false);
@@ -305,7 +534,8 @@ export default function App() {
 
   function tryMove(from, to, promotedPiece) {
     const current = gameRef.current;
-    if (!ready || thinking || current.isGameOver() || current.turn() !== sideRef.current) return false;
+    if (!ready || thinking || manualResultRef.current || current.isGameOver() || current.turn() !== sideRef.current) return false;
+    if (searchRef.current?.evaluate) cancelActiveJob();
     const moves = current.moves({ square: from, verbose: true }).filter((move) => move.to === to);
     if (!moves.length) return false;
     if (moves.some((move) => move.promotion) && !promotedPiece) {
@@ -316,9 +546,14 @@ export default function App() {
       primeAudio();
       const move = current.move({ from, to, ...(promotedPiece ? { promotion: promotedPiece } : {}) });
       if (!move) return false;
+      linesRef.current = null;
+      setLinesState(null);
+      setLastBotLines(null);
       tierLockedRef.current = true;
       setTierLocked(true);
       gameRevisionRef.current += 1;
+      premoveRef.current = null;
+      setPremove(null);
       selectedRef.current = null;
       setSelected(null);
       setPromotion(null);
@@ -332,11 +567,18 @@ export default function App() {
   }
 
   function undoMove() {
-    if (thinking || searchRef.current) return;
+    if (thinking) return;
+    if (searchRef.current?.evaluate) cancelActiveJob();
+    if (searchRef.current) return;
     if (scoredGamesRef.current.has(gameIdRef.current)) return;
     const current = gameRef.current;
     if (!getUndoPlyCount(current.history({ verbose: true }), sideRef.current)) return;
     gameRevisionRef.current += 1;
+    premoveRef.current = null;
+    setPremove(null);
+    linesRef.current = null;
+    setLinesState(null);
+    setLastBotLines(null);
     undoPlayerTurn(current, sideRef.current);
     selectedRef.current = null;
     setSelected(null);
@@ -386,7 +628,32 @@ export default function App() {
 
   function onSquareClick({ square }) {
     const current = gameRef.current;
-    if (!ready || thinking || current.isGameOver() || current.turn() !== sideRef.current || promotion) return;
+    if (!ready || manualResultRef.current || current.isGameOver() || promotion) return;
+    if (current.turn() !== sideRef.current) {
+      // Bot's turn: queue/replace/cancel the single premove.
+      if (selectedRef.current && selectedRef.current !== square) {
+        const from = selectedRef.current;
+        selectedRef.current = null;
+        setSelected(null);
+        if (premoveRef.current && premoveRef.current.from === from && premoveRef.current.to === square) {
+          clearPremove();
+        } else {
+          premoveRef.current = { from, to: square };
+          setPremove(premoveRef.current);
+        }
+        return;
+      }
+      if (premoveRef.current && square === premoveRef.current.to) {
+        clearPremove();
+        return;
+      }
+      const piece = current.get(square);
+      const next = piece?.color === sideRef.current ? square : null;
+      selectedRef.current = next;
+      setSelected(next);
+      return;
+    }
+    if (thinking) return;
     if (selectedRef.current && selectedRef.current !== square && tryMove(selectedRef.current, square)) return;
     const piece = current.get(square);
     const next = piece?.color === sideRef.current ? square : null;
@@ -394,10 +661,101 @@ export default function App() {
     setSelected(next);
   }
 
+  function handleResign() {
+    const current = gameRef.current;
+    if (!ready || thinking || offeringDraw || manualResultRef.current || current.isGameOver()) return;
+    if (!confirmResignRef.current) {
+      confirmResignRef.current = true;
+      setConfirmResign(true);
+      if (confirmResignTimerRef.current) window.clearTimeout(confirmResignTimerRef.current);
+      confirmResignTimerRef.current = window.setTimeout(() => {
+        confirmResignRef.current = false;
+        setConfirmResign(false);
+      }, 4000);
+      return;
+    }
+    endGameManually('resigned');
+  }
+
+  async function offerDraw() {
+    const current = gameRef.current;
+    const worker = workerRef.current;
+    // Idle line analysis must not block an explicit draw offer: cancel it
+    // (its stale bestmove is shielded) and let this evaluation run instead.
+    if (searchRef.current?.evaluate && searchRef.current?.idle) cancelActiveJob();
+    if (!ready || thinking || offeringDraw || drawCooldownRef.current || manualResultRef.current
+      || !worker || searchRef.current || current.isGameOver() || current.turn() !== sideRef.current) return;
+    const fen = current.fen();
+    const revision = gameRevisionRef.current;
+    const botColor = sideRef.current === 'w' ? 'b' : 'w';
+    setOfferingDraw(true);
+    try {
+      const { topLine } = await new Promise((resolve, reject) => {
+        const historyMoves = current.history({ verbose: true });
+        const job = {
+          position: fen,
+          guardFen: fen,
+          revision,
+          history: current.history(),
+          historyUci: historyToUci(historyMoves),
+          depths: new Map(),
+          tier: TIERS[tierRef.current - 1],
+          phase: 'ready',
+          compare: false,
+          evaluate: true,
+          evalDepth: Math.min(TIERS[tierRef.current - 1].depth, 12),
+          evalNodes: 100000,
+          resolve,
+          reject,
+          timer: null,
+          watchdog: null,
+          timedOut: false,
+        };
+        searchRef.current = job;
+        job.timer = window.setTimeout(() => {
+          if (searchRef.current !== job) return;
+          job.timedOut = true;
+          worker.postMessage('stop');
+          job.watchdog = window.setTimeout(() => {
+            if (searchRef.current !== job) return;
+            searchRef.current = null;
+            worker.terminate();
+            if (workerRef.current === worker) workerRef.current = null;
+            setReady(false);
+            reject(new Error('timeout'));
+          }, 4000);
+        }, MAX_SEARCH_MS);
+        worker.postMessage(`setoption name MultiPV value ${multiPvForTier(job.tier)}`);
+        worker.postMessage('isready');
+      });
+      if (gameRevisionRef.current !== revision || gameRef.current.fen() !== fen || manualResultRef.current) return;
+      if (gameRef.current.isGameOver()) return;
+      if (botAcceptsDraw(topLine, botColor, gameRef.current.turn())) {
+        endGameManually('draw-agreed');
+      } else {
+        drawCooldownRef.current = true;
+        setDrawCooldown(true);
+        showToast('JesDaGoat1 declines the draw');
+      }
+    } catch {
+      if (gameRevisionRef.current === revision && gameRef.current.fen() === fen && !manualResultRef.current) {
+        drawCooldownRef.current = true;
+        setDrawCooldown(true);
+        showToast('JesDaGoat1 declines the draw');
+      }
+    } finally {
+      setOfferingDraw(false);
+    }
+  }
+
   async function compareLastMove() {
     const current = gameRef.current;
     const worker = workerRef.current;
-    if (!ready || thinking || !worker || searchRef.current) return;
+    if (searchRef.current?.evaluate && searchRef.current?.idle) {
+      cancelActiveJob();
+      await new Promise((resolve) => window.setTimeout(resolve, 50));
+    }
+    if (!ready || thinking || manualResultRef.current || !worker || searchRef.current) return;
     const historyMoves = current.history({ verbose: true });
     const humanMoves = historyMoves.map((move, index) => ({ move, index }))
       .filter(({ move }) => move.color === sideRef.current);
@@ -493,14 +851,30 @@ export default function App() {
       boxShadow: 'inset 0 0 0 4px rgba(153, 27, 27, .9)',
     };
   }
+  if (premove) {
+    squareStyles[premove.from] = {
+      ...squareStyles[premove.from],
+      backgroundColor: 'rgba(168, 85, 247, .55)',
+      boxShadow: 'inset 0 0 0 4px rgba(168, 85, 247, .95)',
+    };
+    squareStyles[premove.to] = {
+      ...squareStyles[premove.to],
+      backgroundColor: 'rgba(168, 85, 247, .65)',
+      boxShadow: 'inset 0 0 0 4px rgba(168, 85, 247, .95)',
+    };
+  }
 
-  const { status, banner } = getGameStatus(game, { error, ready, thinking, playerSide: side, tierName: tier.name });
+  const analyzing = Boolean(searchRef.current?.evaluate && searchRef.current?.idle);
+  const { status, banner } = getGameStatus(game, { error, ready, thinking, analyzing, manualResult, playerSide: side, tierName: tier.name });
 
   const botParts = lastBotMove?.parts ? Object.entries(lastBotMove.parts).filter(([, value]) => value) : [];
   const tierSearch = `Depth cap ${tier.depth} · ${tier.nodes.toLocaleString()} nodes max · MultiPV ${multiPvForTier(tier)}`;
 
   const summary = getGameSummary(game);
   const canUndo = getUndoPlyCount(history, sideRef.current) > 0 && !scoredGamesRef.current.has(gameIdRef.current);
+  const gameEnded = Boolean(manualResult) || game.isGameOver();
+  const resignDisabled = !ready || thinking || offeringDraw || gameEnded;
+  const drawDisabled = !ready || thinking || offeringDraw || drawCooldown || gameEnded || game.turn() !== side;
   const boardOrientation = (side === 'w') !== flipped ? 'white' : 'black';
 
   function handleAboutKeyDown(event) {
@@ -578,9 +952,23 @@ export default function App() {
                 showNotation: true,
                 animationDurationInMs: 180,
                 allowDrawingArrows: false,
-                allowDragging: ready && !thinking && !game.isGameOver() && !promotion,
-                canDragPiece: ({ piece }) => ready && !thinking && !game.isGameOver() && piece?.pieceType?.[0] === sideRef.current,
-                onPieceDrop: ({ sourceSquare, targetSquare }) => targetSquare ? tryMove(sourceSquare, targetSquare) : false,
+                allowDragging: ready && !gameEnded && !promotion,
+                canDragPiece: ({ piece }) => ready && !gameEnded && piece?.pieceType?.[0] === sideRef.current,
+                onPieceDrop: ({ sourceSquare, targetSquare }) => {
+                  if (!targetSquare) return false;
+                  const current = gameRef.current;
+                  if (current.turn() !== sideRef.current) {
+                    if (premoveRef.current && premoveRef.current.from === sourceSquare && premoveRef.current.to === targetSquare) {
+                      clearPremove();
+                    } else {
+                      premoveRef.current = { from: sourceSquare, to: targetSquare };
+                      setPremove(premoveRef.current);
+                    }
+                    return true;
+                  }
+                  if (thinking) return false;
+                  return tryMove(sourceSquare, targetSquare);
+                },
                 onSquareClick,
               }} />
             </div>
@@ -588,7 +976,7 @@ export default function App() {
               <strong>Promote to:</strong>
               {['q', 'r', 'b', 'n'].map((p) => <button key={p} onClick={() => tryMove(promotion.from, promotion.to, p)}>{pieceNames[p]}</button>)}
             </div>}
-            <p className="hint">Drag a piece, or tap a piece and then a highlighted square.</p>
+            <p className="hint">Drag a piece, or tap a piece and then a highlighted square. While JesDaGoat1 thinks, tap your next move to premove it (promotions premove as queen).</p>
             <div className="buttons game-controls" aria-label="Game controls">
               <button className="primary" onClick={() => newGame(side)}>New game</button>
               <button onClick={() => newGame(Math.random() < 0.5 ? 'w' : 'b')}>Play Random</button>
@@ -597,6 +985,8 @@ export default function App() {
               <button onClick={toggleMute} aria-pressed={muted}>{muted ? 'Unmute sounds' : 'Mute sounds'}</button>
               <button onClick={() => newGame('w')} disabled={side === 'w'}>Play White</button>
               <button onClick={() => newGame('b')} disabled={side === 'b'}>Play Black</button>
+              <button type="button" className="draw-button" onClick={offerDraw} disabled={drawDisabled}>Offer Draw</button>
+              <button type="button" className="resign-button" onClick={handleResign} disabled={resignDisabled}>{confirmResign ? 'Confirm resign?' : 'Resign'}</button>
             </div>
           </section>
 
@@ -624,6 +1014,16 @@ export default function App() {
               </ol> : <p className="muted">Completed results appear here.</p>}
             </section>
             <MaterialPanel summary={summary} />
+            <LinesPanel
+              lines={linesState?.rows || []}
+              perspective={linesState?.perspective || 'user'}
+              chosenUci={lastBotMove ? `${lastBotMove.from}${lastBotMove.to}${lastBotMove.promotion || ''}` : null}
+              lastBotLines={lastBotLines}
+              thinking={thinking}
+              depth={linesState?.depth || null}
+              open={linesOpen}
+              onToggle={() => setLinesOpen((value) => !value)}
+            />
             <MoveHistoryPanel
               history={history}
               onCopy={copyPgn}

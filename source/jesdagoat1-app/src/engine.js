@@ -49,6 +49,7 @@ export function parseInfo(line) {
     multiPV,
     bound,
     cp: scoreToCp({ type: score[1], value: Number(score[2]) }),
+    mate: score[1] === 'mate' ? Number(score[2]) : null,
     pv,
   };
 }
@@ -164,4 +165,124 @@ export function latestCompleteLines(job, position) {
     if (complete.length === required) return complete;
   }
   return [];
+}
+
+// --- Draw offers, idle analysis, displayed lines, and premoves ---
+
+export const DRAW_ACCEPT_MAX_BOT_CP = 50;
+export const IDLE_ANALYSIS = Object.freeze({ depth: 10, nodes: 60000, multiPV: 3 });
+
+/** Accept a draw offer only when the bot is not better than +50 cp and has no forced mate. */
+export function botAcceptsDraw(topLine, botColor, sideToMove) {
+  if (!topLine || !Number.isFinite(topLine.cp)) return false;
+  if (topLine.mate != null && topLine.mate !== 0) {
+    const mateForBot = (topLine.mate > 0) === (sideToMove === botColor);
+    if (mateForBot) return false;
+    return true;
+  }
+  const botCp = sideToMove === botColor ? topLine.cp : -topLine.cp;
+  return botCp <= DRAW_ACCEPT_MAX_BOT_CP;
+}
+
+/** Pure gate used by the idle-analysis effect and unit tests. */
+export function canStartIdleAnalysis({ ready, error, thinking, gameOver, manualEnded, turn, playerSide, hasWorker, hasSearch }) {
+  return Boolean(ready && !error && !thinking && !gameOver && !manualEnded
+    && turn === playerSide && hasWorker && !hasSearch);
+}
+
+function uciToMove(chess, uci) {
+  const match = /^([a-h][1-8])([a-h][1-8])([qrbn])?$/.exec(String(uci || ''));
+  if (!match) return null;
+  const [, from, to, promotion] = match;
+  return chess.moves({ square: from, verbose: true })
+    .find((move) => move.to === to && (promotion ? move.promotion === promotion : !move.promotion)) || null;
+}
+
+/**
+ * Convert raw MultiPV lines (in the position where the side to move is about
+ * to move) into display rows with SAN via chess.js. Stops each PV at the
+ * first illegal UCI token. Returns [] if the position no longer matches.
+ */
+export function buildDisplayLines(positionFen, rawLines) {
+  const base = new Chess(positionFen);
+  const rows = [];
+  for (const line of rawLines || []) {
+    const first = uciToMove(base, line.pv?.[0]);
+    if (!first) continue;
+    const clone = new Chess(positionFen);
+    const sans = [];
+    for (const uci of line.pv) {
+      const move = uciToMove(clone, uci);
+      if (!move) break;
+      const played = clone.move({ from: move.from, to: move.to, ...(move.promotion ? { promotion: move.promotion } : {}) });
+      if (!played) break;
+      sans.push(played.san);
+    }
+    if (!sans.length) continue;
+    rows.push({
+      rank: line.multiPV ?? rows.length + 1,
+      firstUci: line.pv[0],
+      firstSan: sans[0],
+      cp: line.cp,
+      mate: line.mate ?? null,
+      depth: line.depth ?? null,
+      sans,
+    });
+  }
+  return rows;
+}
+
+/**
+ * Find the best (deepest complete) displayable MultiPV set already collected
+ * in a search job, without requiring the full tier MultiPV window.
+ */
+export function displayLinesFromJob(job, positionFen) {
+  if (!job || job.position !== positionFen) return [];
+  const replayed = cloneWithHistory(job.history);
+  if (replayed.fen() !== positionFen) return [];
+  const legalUci = new Set(replayed.moves({ verbose: true }).map((move) => `${move.from}${move.to}${move.promotion || ''}`));
+  const depths = [...job.depths.keys()].sort((a, b) => b - a);
+  for (const depth of depths) {
+    const entries = job.depths.get(depth);
+    const ranks = [...entries.keys()].sort((a, b) => a - b);
+    if (!ranks.length || ranks[0] !== 1) continue;
+    const complete = [];
+    const seen = new Set();
+    for (const rank of ranks) {
+      const info = entries.get(rank);
+      const uci = info?.pv?.[0];
+      if (!info || info.bound || !legalUci.has(uci) || seen.has(uci)) break;
+      seen.add(uci);
+      complete.push(info);
+    }
+    if (complete.length) return buildDisplayLines(positionFen, complete);
+  }
+  return [];
+}
+
+/** Is this queued premove (from/to, queen default promotion) legal right now for the player? */
+export function isPremoveLegal(game, premove, playerSide) {
+  if (!premove || game.isGameOver() || game.turn() !== playerSide) return false;
+  const candidates = game.moves({ square: premove.from, verbose: true }).filter((move) => move.to === premove.to);
+  if (!candidates.length) return false;
+  if (candidates.some((move) => move.promotion)) {
+    return candidates.some((move) => move.promotion === 'q');
+  }
+  return true;
+}
+
+/** Apply a queued premove through chess.js if still legal; returns the played move or null. */
+export function applyPremove(game, premove, playerSide) {
+  if (!isPremoveLegal(game, premove, playerSide)) return null;
+  const candidates = game.moves({ square: premove.from, verbose: true }).filter((move) => move.to === premove.to);
+  const needsPromotion = candidates.some((move) => move.promotion);
+  try {
+    return game.move({
+      from: premove.from,
+      to: premove.to,
+      ...(needsPromotion ? { promotion: 'q' } : {}),
+    }) || null;
+  } catch {
+    return null;
+  }
 }
