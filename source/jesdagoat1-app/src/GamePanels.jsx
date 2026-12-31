@@ -4,6 +4,50 @@ const PIECE_GLYPHS = {
 };
 const PIECE_NAMES = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen' };
 
+export function formatLineEval(line) {
+  if (line.mate != null && line.mate !== 0) return `mate ${line.mate > 0 ? '+' : '−'}${Math.abs(line.mate)}`;
+  if (!Number.isFinite(line.cp)) return '—';
+  if (Math.abs(line.cp) >= 90000) return line.cp > 0 ? 'mate +' : 'mate −';
+  const value = (line.cp / 100).toFixed(1);
+  return line.cp > 0 ? `+${value}` : value;
+}
+
+function LineRows({ lines, chosenUci }) {
+  return <ol className="lines-list">
+    {lines.map((line) => (
+      <li key={`${line.rank}-${line.firstUci}`} className={line.firstUci === chosenUci ? 'line-chosen' : ''}>
+        <span className="line-rank">#{line.rank}</span>
+        <strong className="line-first">{line.firstSan}</strong>
+        <span className="line-eval">{formatLineEval(line)}</span>
+        {line.firstUci === chosenUci && <span className="line-picked">picked</span>}
+        <span className="line-pv">{line.sans.join(' ')}</span>
+      </li>
+    ))}
+  </ol>;
+}
+
+export function LinesPanel({ lines, perspective, chosenUci, lastBotLines, thinking, depth, open, onToggle }) {
+  return <section className="panel lines-panel" aria-label="Engine lines">
+    <div className="panel-heading">
+      <h2>Lines</h2>
+      <button type="button" className="lines-toggle" onClick={onToggle} aria-expanded={open}>{open ? 'Hide lines' : 'Show lines'}</button>
+    </div>
+    {open ? <>
+      <p className="muted lines-note">
+        {perspective === 'bot'
+          ? (thinking ? 'JesDaGoat1’s candidates for the current position, from its perspective.' : 'JesDaGoat1’s candidates for the position before its last move, from its perspective.')
+          : 'Top lines for the current position, from the side to move.'}
+        {depth ? ` Depth ${depth}.` : ''} Display only — tapping a line does nothing.
+      </p>
+      {lines.length ? <LineRows lines={lines} chosenUci={perspective === 'bot' ? chosenUci : null} /> : <p className="muted">No lines yet for this position.</p>}
+      {perspective === 'user' && lastBotLines?.rows?.length ? <>
+        <p className="muted lines-note">JesDaGoat1’s candidates before its last move, from its perspective.{lastBotLines.depth ? ` Depth ${lastBotLines.depth}.` : ''}</p>
+        <LineRows lines={lastBotLines.rows} chosenUci={chosenUci} />
+      </> : null}
+    </> : null}
+  </section>;
+}
+
 function CapturedPieces({ color, pieces }) {
   return <span className="captured-pieces" aria-label={`${color === 'w' ? 'White' : 'Black'} pieces captured`}>
     {pieces.length ? pieces.map((type, index) => <span key={`${type}-${index}`} title={`${color === 'w' ? 'White' : 'Black'} ${PIECE_NAMES[type]}`} aria-hidden="true">{PIECE_GLYPHS[color][type]}</span>) : <span className="empty-capture" aria-hidden="true">—</span>}
